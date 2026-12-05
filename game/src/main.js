@@ -1,9 +1,10 @@
 // Driftlight Survey — the game loop and the rules that hold it together:
-// phases, surveying, collisions, fuel blooms, the derelict, and endings.
+// phases, scanning, the two ways to chart a world (a fast flyby or a slow
+// survey), collisions, fuel blooms, the derelict, traits and endings.
 import { CONFIG } from "./config.js";
 import { createWorld, nearestPlanet, stormActive, allSurveyed } from "./world.js";
 import { createShip, stepShip, damageHull, addFuel } from "./ship.js";
-import { drawFinding, applyFinding, derelictOutcome } from "./discoveries.js";
+import { applySurvey, applyFlyby, derelictSalvage } from "./discoveries.js";
 import { createScan, fireScan, stepScan } from "./scan.js";
 import { createInput, clearEdgeTriggers } from "./input.js";
 import { createAudio, playScan, playReveal, playDiscovery, playThud, playLowFuel } from "./audio.js";
@@ -21,6 +22,13 @@ function formatClock(missionTime) {
   return `SOL 1 · ${mm}:${ss}`;
 }
 
+// Rough fuel to fly `distance` and stop there: accelerate half the way,
+// brake half the way, at the ship's thrust and burn rate.
+export function estimateFuel(distance) {
+  const burnSeconds = 2 * Math.sqrt(Math.max(0, distance) / CONFIG.thrustAccel);
+  return Math.round(burnSeconds * CONFIG.thrustFuelPerSecond);
+}
+
 function newGame(seed) {
   const world = createWorld(seed);
   return {
@@ -35,6 +43,7 @@ function newGame(seed) {
     missionTime: 0,
     phase: "title",
     endReason: null,
+    timeBonus: 0,
     surveyProgress: 0,
     surveyAnchor: null,
     surveyPlanet: null,
@@ -54,36 +63,57 @@ function addLog(title, text, note, tone) {
   if (state.log.length > 40) state.log.shift();
 }
 
+function completeSector() {
+  const left = Math.max(0, CONFIG.missionSeconds - state.missionTime);
+  state.timeBonus = Math.min(CONFIG.timeBonusCap, Math.floor(left / 3));
+  state.ship.data += state.timeBonus;
+  state.phase = "complete";
+  state.endReason = "complete";
+}
+
 function surveyPlanet(planet) {
-  const finding = drawFinding(planet, state.seed);
   const storm = stormActive(planet, state.missionTime);
-  const result = applyFinding(state.ship, planet, finding);
+  const result = applySurvey(state.ship, state.world, planet);
   if (storm) {
     state.ship.fuel = Math.max(0, state.ship.fuel - CONFIG.stormSurveyFuel);
     damageHull(state.ship, CONFIG.stormHullDamage);
     result.note = (result.note ? result.note + " · " : "") + `storm −${CONFIG.stormSurveyFuel} fuel −${CONFIG.stormHullDamage} hull`;
   }
   planet.surveyed = true;
-  state.discovery = { planetName: planet.name, text: finding.text, data: result.data, note: result.note };
+  state.discovery = { planetName: planet.name, text: planet.finding, data: result.data, note: result.note };
   state.discoveryTimer = 6;
-  addLog(planet.name, finding.text, `+${result.data} data${result.note ? ` · ${result.note}` : ""}`, "good");
-  playDiscovery(state.audio);
-  statusEl.textContent = `Surveyed ${planet.name}. ${finding.text}`;
-  if (planet.type === "beacon" || allSurveyed(state.world)) {
-    state.phase = "complete";
-    state.endReason = "complete";
+  addLog(planet.name, planet.finding, `+${result.data} data${result.note ? ` · ${result.note}` : ""}`, storm ? "bad" : "good");
+  if (planet.trait === "relay") {
+    addLog("Relay", "The buried relay wakes and fixes the Mothlight Beacon's position. It is on the chart now.", "", "info");
   }
+  playDiscovery(state.audio);
+  statusEl.textContent = `Surveyed ${planet.name}. ${planet.finding}`;
+  if (planet.type === "beacon" || allSurveyed(state.world)) completeSector();
+}
+
+function flybyPlanet(planet) {
+  state.ship.fuel = Math.max(0, state.ship.fuel - CONFIG.flybyCost);
+  const data = applyFlyby(state.ship, planet);
+  planet.flownBy = true;
+  state.discovery = {
+    planetName: planet.name,
+    text: `Flyby chart — a fast pass banks part of the survey. Come back slow for the rest, and for what ${planet.name} is hiding.`,
+    data,
+    note: "flyby · partial chart",
+  };
+  state.discoveryTimer = 4;
+  addLog(planet.name, "A fast pass over the world — charts skimmed, trait still unknown.", `+${data} data · flyby`, "info");
+  playReveal(state.audio);
 }
 
 function visitDerelict() {
   const derelict = state.world.derelict;
   derelict.visited = true;
-  const outcome = derelictOutcome(state.seed);
-  state.ship.data += outcome.data;
-  if (outcome.hull < 0) damageHull(state.ship, -outcome.hull);
-  state.discovery = { planetName: "Derelict — The Wayward Star", text: outcome.text, data: outcome.data, note: outcome.note };
+  state.ship.fuel = Math.max(0, state.ship.fuel - CONFIG.derelictFuelCost);
+  const salvage = derelictSalvage(state.ship);
+  state.discovery = { planetName: "Derelict — The Wayward Star", text: salvage.text, data: CONFIG.derelictData, note: salvage.note };
   state.discoveryTimer = 6;
-  addLog("Derelict", outcome.text, outcome.note, outcome.hull < 0 ? "bad" : "good");
+  addLog("Derelict", salvage.text, salvage.note, "good");
   playDiscovery(state.audio);
 }
 
@@ -110,16 +140,19 @@ function step(dt) {
   if (state.asteroidCooldown > 0) state.asteroidCooldown -= dt;
   if (state.planetCooldown > 0) state.planetCooldown -= dt;
 
-  // Scan.
+  // Scan. Nivren Lace's echo trait boosts exactly one pulse.
   if (input.scanPressed) {
-    if (fireScan(state.scan, state.ship)) {
+    const boost = Boolean(state.world.scanBoost);
+    if (fireScan(state.scan, state.ship, boost)) {
+      if (boost) state.world.scanBoost = false;
       playScan(state.audio);
     }
   }
   const revealed = stepScan(state.scan, state.world, dt);
   for (const item of revealed) {
     if (item.kind === "planet") {
-      addLog("Scan", `Found ${item.name} — a ${item.type} world, worth a closer look.`, "", "info");
+      const planet = state.world.planets.find((p) => p.name === item.name);
+      addLog("Scan", `Found ${item.name} — a ${item.type} world worth ${planet ? planet.data : "?"} data. ${planet ? planet.traitText : ""}.`, "", "info");
     } else {
       addLog("Scan", "Found a derelict ship adrift — the Wayward Star. Fly close to board it.", "", "info");
     }
@@ -128,6 +161,7 @@ function step(dt) {
 
   // Ship.
   stepShip(state.ship, input, dt);
+  const speed = Math.hypot(state.ship.vx, state.ship.vy);
 
   // Fuel blooms.
   for (const bloom of state.world.blooms) {
@@ -142,7 +176,7 @@ function step(dt) {
 
   // Derelict boarding.
   const derelict = state.world.derelict;
-  if (derelict.revealed && !derelict.visited) {
+  if (derelict.revealed && !derelict.visited && state.ship.fuel >= CONFIG.derelictFuelCost) {
     if (Math.hypot(derelict.x - state.ship.x, derelict.y - state.ship.y) < 70) visitDerelict();
   }
 
@@ -165,11 +199,12 @@ function step(dt) {
   // Planet bumps: the ship cannot land, only survey from orbit. While a
   // survey is running on a planet, that planet does not shove the ship.
   for (const planet of state.world.planets) {
+    if (planet.hidden) continue;
     if (planet === state.surveyPlanet && state.surveyProgress > 0) continue;
     const d = Math.hypot(planet.x - state.ship.x, planet.y - state.ship.y);
     if (d < planet.radius + 12 && state.planetCooldown <= 0) {
       state.planetCooldown = 1.2;
-      damageHull(state.ship, 2);
+      damageHull(state.ship, CONFIG.planetBumpDamage);
       playThud(state.audio);
       const nx = (state.ship.x - planet.x) / (d || 1);
       const ny = (state.ship.y - planet.y) / (d || 1);
@@ -177,12 +212,26 @@ function step(dt) {
       state.ship.y = planet.y + ny * (planet.radius + 20);
       state.ship.vx = nx * 60;
       state.ship.vy = ny * 60;
+      addLog("Impact", `Too close to ${planet.name} — the hull scrapes the upper air.`, `−${CONFIG.planetBumpDamage} hull`, "bad");
     }
   }
 
-  // Surveying: hold E near a revealed world, keep the drift small.
+  // Flybys: a fast pass inside the chart band banks partial data, once.
+  for (const planet of state.world.planets) {
+    if (planet.hidden || !planet.revealed || planet.surveyed || planet.flownBy) continue;
+    const band = CONFIG.surveyRange * (planet.trait === "broad" ? 1.5 : 1);
+    const surface = Math.hypot(planet.x - state.ship.x, planet.y - state.ship.y) - planet.radius;
+    if (surface < band && speed >= CONFIG.flybyMinSpeed && state.ship.fuel >= CONFIG.flybyCost) {
+      flybyPlanet(planet);
+      break;
+    }
+  }
+
+  // Slow survey: hold E near a revealed world, keep the drift small.
   const near = nearestPlanet(state.world, state.ship.x, state.ship.y);
-  state.target = near && near.distance < 600 ? near : null;
+  state.target = near && near.distance < 600
+    ? { ...near, fuelEstimate: estimateFuel(near.distance + near.planet.radius) }
+    : null;
   const candidate = near && near.distance < CONFIG.surveyRange && near.planet.revealed && !near.planet.surveyed
     ? near.planet : null;
   if (candidate && input.surveyHeld && state.ship.fuel >= CONFIG.surveyCost) {
@@ -213,7 +262,7 @@ function step(dt) {
   if (!state.ship.alive) {
     state.phase = "lost";
     state.endReason = "hull";
-  } else if (state.ship.fuel <= 0 && Math.hypot(state.ship.vx, state.ship.vy) < 6) {
+  } else if (state.ship.fuel <= 0 && speed < 6) {
     state.phase = "stranded";
     state.endReason = "fuel";
   } else if (state.missionTime >= CONFIG.missionSeconds) {

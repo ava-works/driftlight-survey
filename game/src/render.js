@@ -136,8 +136,11 @@ function drawPlanet(ctx, planet, camera, missionTime) {
   if (planet.revealed) {
     ctx.fillStyle = "#9fb4d8";
     ctx.font = "12px 'Segoe UI', Arial, sans-serif";
-    const label = planet.type.toUpperCase() + (planet.surveyed ? " · CHARTED ✓" : planet.storm ? " · STORM" : " · UNSURVEYED");
-    ctx.fillText(label, sx, labelY + 17);
+    const status = planet.surveyed ? "CHARTED ✓"
+      : planet.flownBy ? "FLYBY CHARTED · SURVEY FOR THE REST"
+      : "UNSURVEYED";
+    const storm = stormActive(planet, missionTime) ? " · STORM!" : "";
+    ctx.fillText(`${planet.type.toUpperCase()} · ${planet.data} DATA · ${status}${storm}`, sx, labelY + 17);
   } else {
     ctx.fillStyle = "#5a6a8a";
     ctx.font = "12px 'Segoe UI', Arial, sans-serif";
@@ -201,6 +204,27 @@ function drawShip(ctx, ship, camera, time) {
   ctx.arc(6, 0, 2.4, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
+
+  // Drift arrow: where the ship is actually going, separate from where its
+  // nose points — the difference is the whole game.
+  if (speed > 30) {
+    const ax = sx + (ship.vx / speed) * (26 + speed * 0.16);
+    const ay = sy + (ship.vy / speed) * (26 + speed * 0.16);
+    ctx.strokeStyle = "#7fe8ff";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx + (ship.vx / speed) * 20, sy + (ship.vy / speed) * 20);
+    ctx.lineTo(ax, ay);
+    ctx.stroke();
+    const headAngle = Math.atan2(ship.vy, ship.vx);
+    ctx.fillStyle = "#7fe8ff";
+    ctx.beginPath();
+    ctx.moveTo(ax + Math.cos(headAngle) * 8, ay + Math.sin(headAngle) * 8);
+    ctx.lineTo(ax + Math.cos(headAngle + 2.5) * 7, ay + Math.sin(headAngle + 2.5) * 7);
+    ctx.lineTo(ax + Math.cos(headAngle - 2.5) * 7, ay + Math.sin(headAngle - 2.5) * 7);
+    ctx.closePath();
+    ctx.fill();
+  }
 
   // Low-fuel warning blink.
   if (ship.fuel < 20 && ship.alive) {
@@ -273,6 +297,7 @@ function drawMinimap(ctx, world, ship) {
   const sx = (wx) => x + 8 + (wx / CONFIG.worldWidth) * (w - 16);
   const sy = (wy) => y + 20 + (wy / CONFIG.worldHeight) * (h - 28);
   for (const planet of world.planets) {
+    if (planet.hidden) continue;
     ctx.fillStyle = planet.surveyed ? "#9fe8a8" : planet.revealed ? "#ffe9a8" : "#5a6a8a";
     ctx.beginPath();
     ctx.arc(sx(planet.x), sy(planet.y), planet.type === "beacon" ? 5 : 3.5, 0, Math.PI * 2);
@@ -345,32 +370,32 @@ function drawLogPanel(ctx, state) {
   ctx.fillStyle = "#ffe9a8";
   ctx.font = "700 13px 'Segoe UI', Arial, sans-serif";
   if (state.target) {
-    const { planet, distance } = state.target;
+    const { planet, distance, fuelEstimate } = state.target;
     ctx.fillText(`NEAREST: ${planet.name.toUpperCase()}`, x + 16, ty + 22);
     ctx.fillStyle = "#c8d4ec";
     ctx.font = "12px 'Segoe UI', Arial, sans-serif";
     const status = planet.surveyed ? "already charted"
-      : planet.revealed ? `${planet.type} · ${Math.round(distance)}m away`
+      : planet.revealed ? `${planet.type} · ${planet.data} data · ${Math.round(distance)}m away`
       : "unscanned — fire a scan pulse";
     ctx.fillText(status, x + 16, ty + 42);
+    if (!planet.surveyed && planet.revealed) {
+      ctx.fillText(`≈ ${fuelEstimate} fuel to reach and stop · ${planet.traitText.split(" — ")[0]}`, x + 16, ty + 58);
+    }
     if (!planet.surveyed && planet.revealed && distance < 200) {
       ctx.fillStyle = "#9fe8a8";
       ctx.font = "700 12px 'Segoe UI', Arial, sans-serif";
-      ctx.fillText("Hold E to survey — keep the drift small", x + 16, ty + 62);
+      ctx.fillText("Hold E to survey — or fly past fast for a flyby chart", x + 16, ty + 76);
     }
   } else {
     ctx.fillText("No world in range", x + 16, ty + 22);
   }
   // Survey progress bar.
   if (state.surveyProgress > 0) {
-    const by = ty + 74;
+    const by = ty + 86;
     ctx.fillStyle = "#101827";
     ctx.fillRect(x + 16, by, PANEL_WIDTH - 32, 12);
     ctx.fillStyle = "#4fae62";
     ctx.fillRect(x + 17, by + 1, (PANEL_WIDTH - 34) * state.surveyProgress, 10);
-    ctx.fillStyle = "#e8ecff";
-    ctx.font = "700 11px 'Segoe UI', Arial, sans-serif";
-    ctx.fillText("SURVEYING…", x + 16, by + 26);
   }
 }
 
@@ -421,8 +446,9 @@ function drawTitle(ctx, world) {
   ctx.fillStyle = "#9fb4d8";
   ctx.font = "16px 'Segoe UI', Arial, sans-serif";
   ctx.fillText("Thrust with ↑ or W · Steer with ← → or A D · Scan with SPACE or click", CONFIG.viewWidth / 2, 330);
-  ctx.fillText("Fly close to a revealed world and hold E to survey it", CONFIG.viewWidth / 2, 358);
-  ctx.fillText("Fuel is life: gas giants and glowing blooms are the only refills", CONFIG.viewWidth / 2, 386);
+  ctx.fillText("Fly past a world fast to chart it — or hold E beside it for the full survey and its secret", CONFIG.viewWidth / 2, 358);
+  ctx.fillText("Fuel is life: the gas giant scoops it, blooms drip it, and the Beacon stays hidden", CONFIG.viewWidth / 2, 386);
+  ctx.fillText("until the crystal world's relay is surveyed", CONFIG.viewWidth / 2, 410);
   ctx.fillStyle = "#ffe9a8";
   ctx.font = "700 22px 'Segoe UI', Arial, sans-serif";
   ctx.fillText("PRESS ENTER OR CLICK TO LAUNCH", CONFIG.viewWidth / 2, 470);
@@ -444,7 +470,7 @@ function drawEnd(ctx, state) {
   ctx.fillStyle = "#e8ecff";
   ctx.font = "20px 'Segoe UI', Arial, sans-serif";
   const done = state.world.planets.filter((p) => p.surveyed).length;
-  ctx.fillText(`Worlds charted: ${done} of ${state.world.planets.length} · Survey data banked: ${state.ship.data}`,
+  ctx.fillText(`Worlds charted: ${done} of ${state.world.planets.length} · Survey data banked: ${state.ship.data}${win && state.timeBonus ? ` (incl. +${state.timeBonus} time bonus)` : ""}`,
     CONFIG.viewWidth / 2, 272);
   ctx.fillStyle = "#9fb4d8";
   ctx.font = "16px 'Segoe UI', Arial, sans-serif";
@@ -521,8 +547,10 @@ export function render(ctx, state, time) {
     ctx.textAlign = "center";
     ctx.fillText("DERELICT — THE WAYWARD STAR", sx, sy + 30);
   }
-  // Planets.
-  for (const planet of world.planets) drawPlanet(ctx, planet, camera, state.missionTime);
+  // Planets (the Beacon stays off the chart until the relay finds it).
+  for (const planet of world.planets) {
+    if (!planet.hidden) drawPlanet(ctx, planet, camera, state.missionTime);
+  }
   // Asteroids.
   for (const rock of world.asteroids) {
     const [sx, sy] = worldToScreen(camera, rock.x, rock.y);
